@@ -1663,6 +1663,8 @@ fn an_open_file_follows_what_an_agent_writes_to_disk_unless_you_have_unsaved_tex
             .success()
     );
     let mut h = app(dir.clone());
+    // Sin autoguardado (viene encendido): aquí importa lo que queda sin guardar.
+    h.state_mut().autosave = false;
     h.get_by_label("Archivos del proyecto").click();
     h.run_steps(2);
     wait_until(&mut h, "árbol", |a| ws(a).files.listing.contains_key(""));
@@ -1941,6 +1943,8 @@ fn renaming_in_the_tree_keeps_the_open_file_and_its_unsaved_text() {
     std::fs::create_dir_all(dir.join("docs")).unwrap();
     std::fs::write(dir.join("docs/notas.md"), "# Notas\n").unwrap();
     let mut h = app(dir.clone());
+    // Sin autoguardado (viene encendido): aquí importa lo que queda sin guardar.
+    h.state_mut().autosave = false;
     h.get_by_label("Archivos del proyecto").click();
     h.run_steps(2);
     wait_until(&mut h, "árbol", |a| ws(a).files.listing.contains_key(""));
@@ -2035,6 +2039,8 @@ fn a_file_opens_beside_the_tree_is_edited_saved_and_its_changes_are_shown() {
     let dir = project("editor");
     std::fs::write(dir.join("notas.md"), "# Titulo\n- uno\n").unwrap();
     let mut h = app(dir.clone());
+    // Sin autoguardado (viene encendido): aquí se prueba guardar a mano y lo pendiente.
+    h.state_mut().autosave = false;
     h.get_by_label("Archivos del proyecto").click();
     h.run_steps(2);
     wait_until(&mut h, "árbol", |a| ws(a).files.listing.contains_key(""));
@@ -2074,6 +2080,14 @@ fn a_file_opens_beside_the_tree_is_edited_saved_and_its_changes_are_shown() {
     h.run_steps(2);
     let diff = &ws(h.state()).files.viewer.as_ref().unwrap().diff;
     assert!(diff.contains("+export const x = 2;"), "{diff}");
+    // Otro clic en «Cambios» vuelve al editor.
+    h.get_by_label("Cambios").click();
+    h.run_steps(2);
+    assert_eq!(
+        ws(h.state()).files.viewer.as_ref().unwrap().mode,
+        crate::app::files_panel::ViewMode::Edit,
+        "de los cambios se vuelve al editor"
+    );
     // Con cambios sin guardar, abrir otro archivo lo abre en otra pestaña: el primero sigue
     // abierto con lo suyo, y cerrarlo es lo que pregunta.
     h.state_mut().workspaces[0]
@@ -2093,8 +2107,12 @@ fn a_file_opens_beside_the_tree_is_edited_saved_and_its_changes_are_shown() {
     assert_eq!(v.path, "notas.md");
     assert_eq!(
         v.mode,
-        crate::app::files_panel::ViewMode::Preview,
-        "un .md se abre en vista previa"
+        crate::app::files_panel::ViewMode::Edit,
+        "un .md se abre para editar, como cualquier texto"
+    );
+    assert!(
+        h.query_by_label("Vista previa").is_none(),
+        "no hay vista previa: todo se edita directamente"
     );
     assert!(
         ws(h.state())
@@ -4710,6 +4728,7 @@ fn autosave_writes_the_file_after_a_pause_only_when_enabled() {
     let _serial = serial();
     let dir = project("autosave");
     let mut h = app(dir.clone());
+    h.state_mut().autosave = false;
     h.get_by_label("Archivos del proyecto").click();
     h.run_steps(3);
     let ctx = h.ctx.clone();
@@ -4749,14 +4768,105 @@ fn autosave_writes_the_file_after_a_pause_only_when_enabled() {
 }
 
 #[test]
-fn autosave_is_off_by_default_and_remembered_when_on() {
+fn autosave_is_on_by_default_and_remembered_when_off() {
     let _serial = serial();
-    let h = app_with(Store::in_memory().unwrap(), Some(project("autosave-off")));
-    assert!(!h.state().autosave);
+    // Una instalación que nunca tocó el ajuste lo tiene encendido, como VS Code sin botón de guardar.
+    let h = app_with(
+        Store::in_memory().unwrap(),
+        Some(project("autosave-default")),
+    );
+    assert!(h.state().autosave, "el autoguardado viene encendido");
+    // Quien lo encendió antes lo sigue teniendo.
     let store = Store::in_memory().unwrap();
     store.set_setting("autosave", "1").unwrap();
     let h = app_with(store, Some(project("autosave-on")));
     assert!(h.state().autosave);
+    // Y quien lo apagó lo sigue teniendo apagado.
+    let store = Store::in_memory().unwrap();
+    store.set_setting("autosave", "").unwrap();
+    let h = app_with(store, Some(project("autosave-off")));
+    assert!(!h.state().autosave, "apagarlo se recuerda");
+}
+
+/// Con el autoguardado (por defecto), abrir «Cambios» justo después de escribir ya enseña lo
+/// escrito: se guarda antes de calcular el diff, sin esperar la pausa.
+#[test]
+fn changes_show_what_was_just_typed_with_autosave() {
+    let _serial = serial();
+    let dir = project("autosave-diff");
+    let mut h = app(dir.clone());
+    h.get_by_label("Archivos del proyecto").click();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_files(&ctx, UiCmd::FilesOpen("main.ts".into()));
+    h.run_steps(2);
+    ws_mut(h.state_mut()).files.viewer.as_mut().unwrap().content =
+        "export const recien = 3;\n".into();
+    h.run_steps(1);
+    h.get_by_label("Cambios").click();
+    h.run_steps(2);
+    let v = ws(h.state()).files.viewer.as_ref().unwrap();
+    assert!(v.diff.contains("+export const recien = 3;"), "{}", v.diff);
+    assert_eq!(v.content, v.saved, "quedó guardado");
+}
+
+/// Como en VS Code: al seleccionar arrastrando y salir por debajo del editor, el texto se
+/// desplaza solo mientras se mantiene ahí y la selección lo sigue (para copiar un archivo entero).
+#[test]
+fn dragging_a_selection_past_the_editor_bottom_scrolls_it() {
+    let _serial = serial();
+    let dir = project("editor-drag");
+    let text: String = (1..=400).map(|n| format!("linea {n}\n")).collect();
+    std::fs::write(dir.join("largo.txt"), &text).unwrap();
+    let mut h = app(dir);
+    h.get_by_label("Archivos del proyecto").click();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_files(&ctx, UiCmd::FilesOpen("largo.txt".into()));
+    h.run_steps(3);
+    let editor = h
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .rect();
+    let start = editor.min + Vec2::new(60.0, 8.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(start));
+    h.event(button(start, true));
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(start + Vec2::new(0.0, 40.0)));
+    h.run_steps(2);
+    // Por debajo de la ventana (macOS sigue mandando el arrastre fuera) y quieto ahí.
+    let below = egui::pos2(start.x, h.ctx.content_rect().max.y + 30.0);
+    h.event(egui::Event::PointerMoved(below));
+    h.run_steps(1);
+    let selected = |h: &Harness<'_, App>| {
+        egui::TextEdit::load_state(&h.ctx, files_panel::editor_id("largo.txt"))
+            .and_then(|s| s.cursor.char_range())
+            .map_or(0, |r| {
+                let r = r.as_sorted_char_range();
+                r.end.0 - r.start.0
+            })
+    };
+    let first = selected(&h);
+    // Solo pasa el tiempo: sin mover el ratón, la app debe seguir pidiendo fotogramas y
+    // desplazando. `run()` avanza solo mientras la app pide repintar, como la ventana real.
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(50));
+        h.run_ok();
+    }
+    let after = selected(&h);
+    assert!(
+        after > first + 400,
+        "la selección no siguió bajando con el ratón quieto bajo el editor ({first} → {after} caracteres)"
+    );
+    h.event(button(below, false));
+    h.run_steps(2);
 }
 
 /// ⌘F abre la búsqueda en el archivo si el foco está en el editor (si no, sigue siendo la de la
@@ -4898,6 +5008,8 @@ fn two_tabs(name: &str) -> (Harness<'static, App>, PathBuf) {
     let dir = project(name);
     std::fs::write(dir.join("otro.rs"), "fn otro() {}\n").unwrap();
     let mut h = app(dir.clone());
+    // Sin autoguardado (viene encendido): aquí importa lo que queda sin guardar.
+    h.state_mut().autosave = false;
     h.get_by_label("Archivos del proyecto").click();
     h.run_steps(3);
     let ctx = h.ctx.clone();

@@ -147,7 +147,6 @@ pub struct Renaming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
     Edit,
-    Preview,
     Diff,
 }
 
@@ -213,10 +212,6 @@ pub struct Viewer {
 impl Viewer {
     pub(super) fn is_text(&self) -> bool {
         self.image.is_none() && self.message.is_none()
-    }
-
-    fn is_markdown(&self) -> bool {
-        self.path.to_lowercase().ends_with(".md")
     }
 
     pub(super) fn unsaved(&self) -> bool {
@@ -600,7 +595,7 @@ impl App {
             .hline(rest.x_range(), y, egui::Stroke::new(1.0, color));
     }
 
-    /// El archivo abierto: editor, vista previa o cambios, a la izquierda del árbol.
+    /// El archivo abierto: editor o cambios, a la izquierda del árbol.
     pub(super) fn files_viewer_ui(
         ws: &mut Workspace,
         ui: &mut egui::Ui,
@@ -642,16 +637,11 @@ impl App {
                 {
                     cmds.push(UiCmd::ToggleTerminal);
                 }
-                if v.is_text() {
-                    let mut mode = |ui: &mut egui::Ui, m: ViewMode, text: &str| {
-                        if ui.selectable_label(v.mode == m, text).clicked() && v.mode != m {
-                            cmds.push(UiCmd::FilesMode(m));
-                        }
-                    };
-                    if v.is_markdown() {
-                        mode(ui, ViewMode::Preview, tr!("Vista previa"));
-                    }
-                    mode(ui, ViewMode::Diff, tr!("Cambios"));
+                // «Cambios» enseña el diff; otro clic vuelve al editor.
+                let diff = v.mode == ViewMode::Diff;
+                if v.is_text() && ui.selectable_label(diff, tr!("Cambios")).clicked() {
+                    let next = if diff { ViewMode::Edit } else { ViewMode::Diff };
+                    cmds.push(UiCmd::FilesMode(next));
                 }
             });
         });
@@ -709,7 +699,6 @@ impl App {
                             } = v;
                             code_editor(ui, content, path, highlight, marks, peek, find);
                         }
-                        ViewMode::Preview => markdown(ui, &v.content),
                         ViewMode::Diff => {
                             let Viewer {
                                 diff,
@@ -1210,6 +1199,10 @@ impl App {
                 let root = ws.project.path.clone();
                 if let Some(v) = ws.files.viewer.as_mut() {
                     v.mode = mode;
+                    // Con autoguardado, lo último escrito entra en el diff (en él no se autoguarda).
+                    if mode == ViewMode::Diff && ws.files.autosave && v.unsaved() {
+                        ws.files.error = save_viewer(&root, v).err();
+                    }
                     if mode == ViewMode::Diff {
                         // El diff nuevo puede tener otras líneas: lo comentado ya no vale.
                         v.comments.clear();
@@ -1316,9 +1309,6 @@ impl App {
                 viewer.saved = text.clone();
                 viewer.content = text;
                 viewer.marks = gutter(&root, rel);
-                if viewer.is_markdown() {
-                    viewer.mode = ViewMode::Preview;
-                }
             }
             Ok(forge_core::files::Loaded::Image) => match picture(&root.join(rel)) {
                 Ok(t) => viewer.image = Some(t),
@@ -1400,48 +1390,6 @@ impl App {
             ws.files.drop_under(rel);
         }
     }
-}
-
-/// Markdown sencillo: títulos, listas, bloques de código y párrafos.
-fn markdown(ui: &mut egui::Ui, text: &str) {
-    let mut code = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            code = !code;
-            continue;
-        }
-        if code {
-            ui.label(
-                RichText::new(line)
-                    .monospace()
-                    .size(12.0)
-                    .color(theme::TEXT_2),
-            );
-        } else if let Some((level, title)) = heading(line) {
-            let size = [22.0, 18.0, 16.0, 14.5][level.min(4) - 1];
-            ui.label(RichText::new(title).size(size).strong().color(theme::TEXT));
-        } else if let Some(item) = line
-            .trim_start()
-            .strip_prefix("- ")
-            .or_else(|| line.trim_start().strip_prefix("* "))
-        {
-            ui.label(RichText::new(format!("•  {item}")).size(13.0));
-        } else if line.trim().is_empty() {
-            ui.add_space(4.0);
-        } else {
-            ui.label(RichText::new(line).size(13.0));
-        }
-    }
-}
-
-/// «## Título» → (2, «Título»).
-fn heading(line: &str) -> Option<(usize, &str)> {
-    let hashes = line.chars().take_while(|c| *c == '#').count();
-    (1..=6)
-        .contains(&hashes)
-        .then(|| line[hashes..].strip_prefix(' '))
-        .flatten()
-        .map(|t| (hashes, t))
 }
 
 /// Un diff con las líneas añadidas en verde y las quitadas en rojo. Un clic en una línea
@@ -1606,6 +1554,7 @@ fn code_editor(
             .desired_rows(30)
             .layouter(&mut layouter)
             .show(ui);
+        drag_autoscroll(ui, &out.response);
         let painter = ui.painter().clone();
         let origin = out.galley_pos;
         // La línea del cursor, resaltada detrás del texto.
@@ -1694,6 +1643,53 @@ fn code_editor(
             );
         }
     });
+}
+
+/// Como VS Code: con una selección arrastrándose y el ratón por encima o por debajo de lo
+/// visible del editor, el texto se desplaza solo (más rápido cuanto más lejos) aunque el ratón
+/// no se mueva. El TextEdit pone el cursor bajo el ratón en cada fotograma, así que la
+/// selección sigue al desplazamiento.
+fn drag_autoscroll(ui: &egui::Ui, editor: &egui::Response) {
+    if !editor.dragged() {
+        return;
+    }
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+        return;
+    };
+    let view = ui.clip_rect();
+    // Cuánto se pasa el ratón del borde (con signo), en cada eje: el código no se parte, así
+    // que también se desplaza de lado.
+    let past = |at: f32, range: egui::Rangef| {
+        if at > range.max {
+            at - range.max
+        } else if at < range.min {
+            at - range.min
+        } else {
+            0.0
+        }
+    };
+    let past = Vec2::new(
+        past(pointer.x, view.x_range()),
+        past(pointer.y, view.y_range()),
+    );
+    if past == Vec2::ZERO {
+        return;
+    }
+    // Píxeles por segundo: de unas diez líneas a unas doscientas, según lo lejos que esté.
+    let speed = |d: f32| {
+        if d == 0.0 {
+            0.0
+        } else {
+            (d.abs() * 12.0).clamp(200.0, 4000.0) * d.signum()
+        }
+    };
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    ui.scroll_with_delta_animation(
+        -Vec2::new(speed(past.x), speed(past.y)) * dt,
+        egui::style::ScrollAnimation::none(),
+    );
+    // Sin eventos del ratón no llegan fotogramas: se piden mientras siga fuera.
+    ui.ctx().request_repaint();
 }
 
 /// Si un agente cambió en disco el archivo abierto y no hay texto tuyo sin guardar, lo vuelve

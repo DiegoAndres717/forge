@@ -839,7 +839,7 @@ fn ui_preview() {
     settle(&mut harness);
     save(&mut harness, &out, "12c-archivos-papelera");
     harness.state_mut().workspaces[0].files.confirm_trash = None;
-    // Un archivo abierto al lado del árbol: vista previa de Markdown y sus cambios.
+    // Un archivo abierto al lado del árbol: un Markdown en el editor y sus cambios.
     for (cmd, name) in [
         (UiCmd::FilesOpen("README.md".into()), "12d-archivo-markdown"),
         (
