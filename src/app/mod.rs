@@ -522,7 +522,7 @@ impl App {
             settings,
             sidebar: true,
             drawer_width: GUARD_WIDTH,
-            autosave: false,
+            autosave: true,
             tabs_below: false,
             keep_awake_on: false,
             keep_awake: keep_awake::new(),
@@ -606,7 +606,9 @@ impl App {
         {
             app.drawer_width = w.max(DRAWER_MIN);
         }
-        app.autosave = app.db(|s| s.setting("autosave")).flatten().as_deref() == Some("1");
+        // Encendido salvo que alguien lo apagara (se guarda vacío): también en las instalaciones
+        // que nunca tocaron el ajuste, de cuando venía apagado.
+        app.autosave = app.db(|s| s.setting("autosave")).flatten().as_deref() != Some("");
         app.keep_awake_on = app.db(|s| s.setting("keep_awake")).flatten().as_deref() == Some("1");
         app.tabs_below =
             app.db(|s| s.setting("terminal_tabs")).flatten().as_deref() == Some("bottom");

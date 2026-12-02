@@ -3195,7 +3195,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Cerrar archivo", "Close file"),
     ("Guardar (⌘S)", "Save (⌘S)"),
     ("Cambios", "Changes"),
-    ("Vista previa", "Preview"),
     ("Hay cambios sin guardar.", "There are unsaved changes."),
     ("Seguir editando", "Keep editing"),
     (
